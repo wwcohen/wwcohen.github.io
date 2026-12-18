@@ -340,7 +340,23 @@ function seek(t) {
 function setState(s) {
   state = s; document.body.dataset.state = s;
   $('#undo').disabled = !undo || s !== 'stopped';
+  keepAwake(s !== 'stopped');
 }
+
+// Keep the screen on while playing or recording (a phone that sleeps suspends the audio).
+let wake = null;
+async function keepAwake(on) {
+  if (!navigator.wakeLock) return;
+  if (!on) { if (wake) wake.release(); wake = null; return; }
+  if (wake) return;
+  try {
+    const w = await navigator.wakeLock.request('screen');
+    if (state === 'stopped') return w.release();   // stopped while the request was pending
+    wake = w; w.onrelease = () => { if (wake === w) wake = null; };
+  } catch {}
+}
+// The browser drops the lock when the page is hidden; take it again on return.
+document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && keepAwake(state !== 'stopped'));
 
 $('#undo').onclick = () => {
   if (!undo || state !== 'stopped') return;
