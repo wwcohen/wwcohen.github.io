@@ -77,24 +77,32 @@
   <label>BPM <input type="number" id="bpm" min="30" max="300"></label>
   <label><input type="checkbox" id="countIn"> 1-bar count-in</label>
   <button id="mix">Export mix (WAV)</button>
+  <button id="saveSess" title="Download this page with the tracks and mix settings inside it">Save session</button>
 </div>
 <ul class="hint">
   <li><b>Use headphones</b> while overdubbing, or the mic will pick up the other tracks.</li>
   <li>Arm a track (<b>R</b> button), then press ● to record. Recording drops in at the playhead and keeps whatever was after the point where you stop, like tape.</li>
   <li><b>Latency</b> moves new takes earlier so they line up with what you heard. To measure it, unplug your headphones, turn the speakers up, keep the room quiet and press <b>Calibrate</b>. If takes still sound late, increase the value; if they sound early, decrease it.</li>
   <li>Click a waveform to move the playhead. Tracks are saved in this browser and are still there after a reload.</li>
+  <li><b>Save session</b> downloads a copy of this page with the tracks inside it. Open that file in a browser to pick up where you left off, or send it to someone to add a part. Save again to keep your changes in a file.</li>
   <li>Keys: Space play/stop · R record · Home return to start.</li>
 </ul>
 
+<script type="application/json" id="session"></script>
 <script>
 const N = 4, VIEW_MIN = 30;
 const $ = s => document.querySelector(s);
+// This page's source, captured before the script changes the DOM; Save session writes a copy of it.
+const SRC = '<!doctype html>\n' + document.documentElement.outerHTML, SESS_TAG = $('#session').outerHTML;
+const SESSION = JSON.parse($('#session').textContent || 'null');
+const stored = JSON.parse(localStorage.getItem('fourtrack') || '{}');
+const fresh = SESSION && SESSION.id !== stored.loadedId;   // a session file opened for the first time
 const ctx = new AudioContext({ latencyHint: 'interactive' });
 const sr = ctx.sampleRate;
 const S = Object.assign({
   latencyMs: null, inGainDb: 0, bpm: 100, click: false, countIn: true, monitor: false, armed: 0,
   tracks: Array.from({ length: N }, (_, i) => ({ name: `Track ${i + 1}`, vol: 0.8, pan: 0, mute: false, solo: false })),
-}, JSON.parse(localStorage.getItem('fourtrack') || '{}'));
+}, stored, fresh ? { ...SESSION.settings, loadedId: SESSION.id } : {});
 const save = () => localStorage.setItem('fourtrack', JSON.stringify(S));
 const setStatus = msg => $('#status').textContent = msg || '';
 
@@ -138,7 +146,9 @@ class Rec extends AudioWorkletProcessor {
 }
 registerProcessor('rec', Rec);`;
 let recNode, chunks = [], captureDone = null;
-const ready = ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' }))).then(() => {
+// Blob URLs fail on a page opened from a file (origin "null"); data: URLs work there.
+const ready = ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' })))
+  .catch(() => ctx.audioWorklet.addModule('data:text/javascript,' + encodeURIComponent(WORKLET))).then(() => {
   recNode = new AudioWorkletNode(ctx, 'rec');
   recNode.connect(ctx.destination);   // outputs silence; keeps the node being processed
   recNode.port.onmessage = e => e.data === 'done' ? captureDone(chunks) : chunks.push(e.data);
@@ -419,6 +429,17 @@ $('#mix').onclick = async () => {
   const r = await off.startRendering();
   download(wav([r.getChannelData(0), r.getChannelData(1)], r.sampleRate), 'mixdown.wav');
 };
+const toDataURL = blob => new Promise(r => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(blob); });
+$('#saveSess').onclick = async () => {
+  if (state !== 'stopped') return;
+  setStatus('Saving session…');
+  const { latencyMs, inGainDb, monitor, loadedId, ...settings } = S;   // device-specific settings stay out
+  const sess = { id: Date.now(), settings,
+    audio: await Promise.all(T.map(t => t.buf && toDataURL(wav([t.buf.getChannelData(0)], t.buf.sampleRate)))) };
+  const tag = `<script type="application/json" id="session">${JSON.stringify(sess).replace(/</g, '\\u003c')}<\/script>`;
+  download(new Blob([SRC.replace(SESS_TAG, () => tag)], { type: 'text/html' }), `fourtrack-${new Date().toISOString().slice(0, 10)}.html`);
+  setStatus('');
+};
 $('#clearAll').onclick = () => {
   if (state !== 'stopped' || !confirm('Erase all four tracks?')) return;
   T.forEach((_, i) => { setBuf(i, null); persist(i); });
@@ -434,6 +455,11 @@ async function resample(data, rate) {
 }
 (async () => {
   for (let i = 0; i < N; i++) {
+    if (fresh) {   // load the tracks embedded in a session file, replacing what this browser had stored
+      const u = SESSION.audio[i];
+      setBuf(i, u && (await ctx.decodeAudioData(await (await fetch(u)).arrayBuffer())).getChannelData(0));
+      persist(i); continue;
+    }
     const v = await idb('get', `track${i}`);
     if (v) setBuf(i, v.sr === sr ? v.data : await resample(v.data, v.sr));
   }
